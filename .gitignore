@@ -8,9 +8,6 @@ build/
 *.egg
 .eggs/
 
-# 打包
-MSMailClient.spec
-
 # 虚拟环境
 .venv/
 venv/

@@ -1,0 +1,150 @@
+name: Build & Release
+
+# 触发方式：
+#   1) push 形如 v1.0 / v1.1 的标签 —— 自动构建并发布 Release
+#   2) 手动运行（Actions → Build & Release → Run workflow），需填写 tag
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的标签，例如 v1.1（不存在会自动创建）'
+        required: true
+        type: string
+
+# 创建 Release / 上传产物需要写权限
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_NAME: MSMailClient
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: macos-15        # Apple Silicon
+            arch: arm64
+          - runner: macos-15-intel  # Intel
+            arch: x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Syntax check
+        run: python -m py_compile mail_gui.py
+
+      # spec 是唯一打包配置来源，命令行不再传 --add-data / --collect-all
+      - name: Build app bundle
+        run: pyinstaller --noconfirm --clean MSMailClient.spec
+
+      - name: Verify bundle architecture
+        run: |
+          test -d "dist/$APP_NAME.app"
+          lipo -info "dist/$APP_NAME.app/Contents/MacOS/$APP_NAME" | tee /tmp/lipo.txt
+          grep -q "${{ matrix.arch }}" /tmp/lipo.txt
+
+      # 用 ditto 保留可执行权限和资源分叉
+      - name: Package zip
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            "dist/$APP_NAME.app" "$APP_NAME-macOS-${{ matrix.arch }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-macOS-${{ matrix.arch }}
+          path: ${{ env.APP_NAME }}-macOS-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Syntax check
+        run: python -m py_compile mail_gui.py
+
+      # spec 是唯一打包配置来源，命令行不再传 --add-data / --collect-all
+      - name: Build executable
+        run: pyinstaller --noconfirm --clean MSMailClient.spec
+
+      - name: Verify output
+        run: |
+          if (-not (Test-Path "dist/$env:APP_NAME/$env:APP_NAME.exe")) {
+            throw "未找到 dist/$env:APP_NAME/$env:APP_NAME.exe"
+          }
+
+      - name: Package zip
+        run: |
+          Compress-Archive -Path "dist/$env:APP_NAME" `
+            -DestinationPath "$env:APP_NAME-Windows-x64.zip" -CompressionLevel Optimal
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-Windows-x64
+          path: ${{ env.APP_NAME }}-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish release
+    needs:
+      - build-macos
+      - build-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -lh artifacts
+
+      - name: Create / update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
+          files: artifacts/*.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true
