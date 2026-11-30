@@ -149,6 +149,8 @@ DEFAULT_PREFS: dict[str, Any] = {
     "auto_name": f"default_only",       # default_only | never
     "preserve_email_case": True,
     "import_conflicts": f"merge",       # merge | skip
+    "page_size": DEFAULT_PAGE_SIZE,
+    "show_token": False,
 }
 
 
@@ -342,8 +344,14 @@ class AccountStore:
                     prefs["auto_name"] = raw_prefs["auto_name"]
                 if isinstance(raw_prefs.get("preserve_email_case"), bool):
                     prefs["preserve_email_case"] = raw_prefs["preserve_email_case"]
+                if isinstance(raw_prefs.get("show_token"), bool):
+                    prefs["show_token"] = raw_prefs["show_token"]
                 if raw_prefs.get("import_conflicts") in ("merge", "skip"):
                     prefs["import_conflicts"] = raw_prefs["import_conflicts"]
+                page_size = raw_prefs.get("page_size")
+                if isinstance(page_size, int) and not isinstance(page_size, bool):
+                    if page_size in PAGE_SIZE_CHOICES:
+                        prefs["page_size"] = page_size
         return {"version": 1, "current": current, "prefs": prefs}
 
     def _ensure_current(self) -> None:
@@ -1162,9 +1170,10 @@ class MailApp(tk.Tk):
         self._refresh_context: dict[str, Any] | None = None
         self._suppress_account_select = False
         self._account_visible_ids: list[str] = []
-        self._account_tip: tk.Toplevel | None = None
+        self._account_tip: tk.Frame | None = None
         self._account_tip_job: str | None = None
         self._account_tip_row: str | None = None
+        self._settings_dialog: tk.Toplevel | None = None
         self._account_drag_anchor: str | None = None
         self._account_drag_active = False
         self._closing = False
@@ -1186,9 +1195,9 @@ class MailApp(tk.Tk):
         # ---- 变量 ----
         self.client_id_var = tk.StringVar(value=CLIENT_ID_DEFAULT)
         self.refresh_token_var = tk.StringVar()
-        self.show_token_var = tk.BooleanVar(value=False)
+        self.show_token_var = tk.BooleanVar(value=self.store.prefs["show_token"])
         self.folder_var = tk.StringVar(value=FOLDER_CHOICES[0][0])
-        self.page_size_var = tk.StringVar(value=str(DEFAULT_PAGE_SIZE))
+        self.page_size_var = tk.StringVar(value=str(self.store.prefs["page_size"]))
         self.filter_var = tk.StringVar()
         self.account_search_var = tk.StringVar()
         self.account_id_var = tk.StringVar()
@@ -1363,7 +1372,9 @@ class MailApp(tk.Tk):
 
         ttk.Label(card, text=f"Refresh Token", style=f"CardMuted.TLabel").grid(
             row=0, column=2, sticky=f"w", padx=(0, 8))
-        self.token_entry = ttk.Entry(card, textvariable=self.refresh_token_var, show=f"•")
+        self.token_entry = ttk.Entry(
+            card, textvariable=self.refresh_token_var,
+            show=f"" if self.show_token_var.get() else f"•")
         self.token_entry.grid(row=0, column=3, sticky=f"ew", padx=(0, 16))
         self._attach_entry_menu(self.token_entry)
 
@@ -1607,13 +1618,27 @@ class MailApp(tk.Tk):
             messagebox.showwarning(f"导入账户", message, parent=self)
 
     def _open_settings(self) -> None:
+        if self._settings_dialog is not None:
+            try:
+                if self._settings_dialog.winfo_exists():
+                    self._settings_dialog.lift()
+                    self._settings_dialog.focus_set()
+                    return
+            except tk.TclError:
+                pass
+            self._settings_dialog = None
+
         dialog = tk.Toplevel(self)
+        self._settings_dialog = dialog
         dialog.title(f"偏好设置")
         dialog.configure(bg=BG)
-        dialog.transient(self)
         dialog.resizable(False, False)
         frame = ttk.Frame(dialog, padding=16)
         frame.pack(fill=f"both", expand=True)
+
+        def close() -> None:
+            self._settings_dialog = None
+            dialog.destroy()
 
         tk.Label(
             frame, text=f"名称自动填充", bg=BG, fg=TEXT,
@@ -1638,6 +1663,14 @@ class MailApp(tk.Tk):
             selectcolor=SURFACE, highlightthickness=0, anchor=f"w",
         ).pack(anchor=f"w", pady=(10, 0), padx=(12, 0))
 
+        show_token_pref_var = tk.BooleanVar(
+            value=bool(self.store.prefs.get(f"show_token", False)))
+        tk.Checkbutton(
+            frame, text=f"显示 Refresh Token", variable=show_token_pref_var,
+            bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
+            selectcolor=SURFACE, highlightthickness=0, anchor=f"w",
+        ).pack(anchor=f"w", pady=(10, 0), padx=(12, 0))
+
         tk.Label(
             frame, text=f"导入冲突处理", bg=BG, fg=TEXT,
             font=(UI_FONT, BASE_FONT_SIZE + 1, f"bold"),
@@ -1654,6 +1687,16 @@ class MailApp(tk.Tk):
                 selectcolor=SURFACE, highlightthickness=0, anchor=f"w",
             ).pack(anchor=f"w", padx=(12, 0))
 
+        tk.Label(
+            frame, text=f"邮件列表每页数量", bg=BG, fg=TEXT,
+            font=(UI_FONT, BASE_FONT_SIZE + 1, f"bold"),
+        ).pack(anchor=f"w", pady=(14, 0))
+        page_size_pref_var = tk.StringVar(value=str(self.store.prefs["page_size"]))
+        ttk.Combobox(
+            frame, textvariable=page_size_pref_var, state=f"readonly", width=8,
+            values=[str(size) for size in PAGE_SIZE_CHOICES],
+        ).pack(anchor=f"w", padx=(12, 0), pady=(4, 0))
+
         ttk.Label(
             frame, text=f"名称策略只影响后续自动填充，不会覆盖自定义名称。",
             style=f"Muted.TLabel", wraplength=380, justify=f"left",
@@ -1665,28 +1708,34 @@ class MailApp(tk.Tk):
         def save() -> None:
             self.store.prefs[f"auto_name"] = auto_var.get()
             self.store.prefs[f"preserve_email_case"] = bool(case_var.get())
+            show_token = bool(show_token_pref_var.get())
+            self.store.prefs[f"show_token"] = show_token
+            self.show_token_var.set(show_token)
+            self.token_entry.configure(show=f"" if show_token else f"•")
             self.store.prefs[f"import_conflicts"] = conflict_var.get()
+            page_size = int(page_size_pref_var.get())
+            self.store.prefs[f"page_size"] = page_size
+            self.page_size_var.set(str(page_size))
             self.store.save_settings()
-            dialog.destroy()
+            close()
             self._set_status(f"设置已保存，新的行为立即生效。")
 
         ttk.Button(
             buttons, text=f"保存", style=f"Accent.TButton",
             command=save).pack(side=f"right")
         ttk.Button(
-            buttons, text=f"取消", command=dialog.destroy
+            buttons, text=f"取消", command=close
         ).pack(side=f"right", padx=(0, 8))
-        dialog.protocol(f"WM_DELETE_WINDOW", dialog.destroy)
-        dialog.bind(f"<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol(f"WM_DELETE_WINDOW", close)
+        dialog.bind(f"<Escape>", lambda _event: close())
         dialog.update_idletasks()
         width = max(dialog.winfo_reqwidth(), 460)
         height = dialog.winfo_reqheight()
         x = self.winfo_rootx() + (self.winfo_width() - width) // 2
         y = self.winfo_rooty() + (self.winfo_height() - height) // 3
         dialog.geometry(f"{width}x{height}+{max(x, 0)}+{max(y, 0)}")
-        dialog.grab_set()
+        dialog.lift()
         dialog.focus_set()
-        self.wait_window(dialog)
 
     def _open_data_dir(self) -> None:
         try:
@@ -1750,20 +1799,20 @@ class MailApp(tk.Tk):
         search.pack(fill=f"x", pady=(0, 2))
         ttk.Label(search, image=self.icons.get(f"search-muted"),
                   style=f"Card.TLabel").pack(side=f"left")
+        ttk.Button(
+            search, text=f"×", width=1, style=f"Link.TButton",
+            command=lambda: self.account_search_var.set(f"")).pack(side=f"right")
         self.account_search_entry = ttk.Entry(
             search, textvariable=self.account_search_var)
         self.account_search_entry.pack(
             side=f"left", fill=f"x", expand=True, padx=(6, 4))
         self._attach_entry_menu(self.account_search_entry)
-        ttk.Button(
-            search, text=f"×", width=2, style=f"Link.TButton",
-            command=lambda: self.account_search_var.set(f"")).pack(side=f"left")
         self.account_search_var.trace_add(
             f"write", lambda *_: self._refresh_accounts(preserve_selection=True))
 
         ttk.Label(
             panel, text=f"搜索：ID · 名称 · 邮箱 · Client ID · Refresh Token",
-            style=f"CardMuted.TLabel", wraplength=210, justify=f"left",
+            style=f"CardMuted.TLabel", wraplength=240, justify=f"left",
         ).pack(anchor=f"w", pady=(0, 6))
 
         wrap = ttk.Frame(panel, style=f"Card.TFrame")
@@ -2097,7 +2146,10 @@ class MailApp(tk.Tk):
     # ------------------------------------------------------------
 
     def _toggle_token_visible(self) -> None:
-        self.token_entry.configure(show=f"" if self.show_token_var.get() else f"•")
+        visible = self.show_token_var.get()
+        self.token_entry.configure(show=f"" if visible else f"•")
+        self.store.prefs["show_token"] = visible
+        self.store.save_settings()
 
     def _restore_session(self) -> None:
         current = self.store.current()
@@ -2283,30 +2335,38 @@ class MailApp(tk.Tk):
             f"创建：{self._display_time(account.get('created_at'))}",
             f"更新：{self._display_time(account.get('updated_at'))}",
         ]
-        tip = tk.Toplevel(self)
-        tip.overrideredirect(True)
-        try:
-            tip.attributes(f"-topmost", True)
-        except tk.TclError:
-            pass
-        border = tk.Frame(tip, bg=BORDER)
-        border.pack(fill=f"both", expand=True)
+        tip = tk.Frame(self, bg=BORDER)
         label = tk.Label(
-            border, text=f"\n".join(lines), justify=f"left", anchor=f"w",
-            bg=SURFACE, fg=TEXT, font=(UI_FONT, BASE_FONT_SIZE - 1),
+            tip, text=f"\n".join(lines), justify=f"left", anchor=f"w",
+            # 负字号按像素计，避免点字号随外接屏 DPI 缩放变大。
+            bg=SURFACE, fg=TEXT, font=(UI_FONT, -(BASE_FONT_SIZE - 1)),
             padx=10, pady=8, wraplength=360)
         label.pack(padx=1, pady=1)
         tip.update_idletasks()
         width = tip.winfo_reqwidth()
         height = tip.winfo_reqheight()
-        x = min(max(x + 14, 0), max(self.winfo_screenwidth() - width - 8, 0))
-        y = min(max(y + 18, 0), max(self.winfo_screenheight() - height - 8, 0))
-        tip.geometry(f"+{x}+{y}")
+        x = x - self.winfo_rootx() + 14
+        y = y - self.winfo_rooty() + 18
+        if x + width > self.winfo_width():
+            x -= width + 28
+        if y + height > self.winfo_height():
+            y -= height + 36
+        x = max(x, 0)
+        y = max(y, 0)
+        tip.place(x=x, y=y)
+        tip.lift()
         self._account_tip = tip
 
     def _display_time(self, value: Any) -> str:
         text = str(value or f"")
-        return text.replace(f"T", f" ")[:19] if text else f"—"
+        if not text:
+            return f"—"
+        try:
+            local_time = datetime.fromisoformat(
+                text.replace(f"Z", f"+00:00")).astimezone()
+            return local_time.strftime(f"%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return text.replace(f"T", f" ")[:19]
 
     def _activate_account(self, account: dict[str, Any]) -> None:
         """切换账户时先加载本地缓存，供自动刷新期间展示。"""
@@ -2336,6 +2396,9 @@ class MailApp(tk.Tk):
         menu.add_command(
             label=f"复制账户信息",
             command=lambda: self._defer_menu_command(self._copy_account_info))
+        menu.add_command(
+            label=f"复制邮箱地址",
+            command=lambda: self._defer_menu_command(self._copy_account_email))
         menu.add_separator()
         menu.add_command(
             label=f"删除选中账户…",
@@ -2523,6 +2586,18 @@ class MailApp(tk.Tk):
                 f"更新：{self._display_time(account.get('updated_at'))}",
             ]))
         self._copy(f"\n\n".join(blocks), f"账户信息")
+
+    def _copy_account_email(self) -> None:
+        selection = list(self.account_tree.selection())
+        if not selection and self.current_account_id:
+            selection = [self.current_account_id]
+        emails = [
+            str(account["email"]).strip()
+            for account_id in selection
+            if (account := self.store.get(account_id)) is not None
+            and account.get("email")
+        ]
+        self._copy("\n".join(emails), f"邮箱地址")
 
     def _start_new_account(self) -> None:
         self.current_account_id = None
@@ -2914,6 +2989,8 @@ class MailApp(tk.Tk):
             self._set_status(f"已切换文件夹（本地缓存），点击「拉取邮件」联网更新。")
 
     def _on_page_size_changed(self, _event: tk.Event | None = None) -> None:
+        self.store.prefs["page_size"] = int(self.page_size_var.get())
+        self.store.save_settings()
         self._set_status(f"每页数量已更新，下次拉取生效。")
 
     # ------------------------------------------------------------
