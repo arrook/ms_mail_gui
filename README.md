@@ -60,6 +60,7 @@ email----password----client_id----refresh_token
 - 超过 4 段时只取前 4 段；同一文件内 `client_id + refresh_token` 重复的记录只处理一次。
 - 默认「合并更新」：按邮箱（忽略大小写）或 `client_id + refresh_token` 匹配已有账户，保留自定义名称、备注和颜色，更新令牌 / 密码；可在设置中改为「跳过已存在账户」。
 - 邮箱大小写默认保留大写写法；导入账户的默认名称使用邮箱。
+- 除菜单外，也可把一个或多个 `*.txt` 账户文件直接**拖入程序窗口任意位置**导入，效果与菜单导入一致；非 `.txt` 项会被忽略（拖拽依赖 `tkinterdnd2`，缺少时功能自动隐藏，不影响其他功能）。
 
 ## 功能
 
@@ -104,6 +105,7 @@ Compress-Archive -Path dist\MSMailClient -DestinationPath MSMailClient-Windows-x
 - `MSMailClient.spec` 已纳入版本控制，是**唯一打包配置来源**；`pyinstaller xxx.spec` 时命令行上的 `--add-data` / `--icon` / `--name` / `--collect-all` 等选项会被忽略，改配置请直接改 spec。
 - spec 用 `sys.platform` 选择 `app.ico` / `app.icns`，`BUNDLE`（`.app` 外壳）只在 macOS 生成，因此 Windows / Linux 可直接复用同一文件。
 - `curl_cffi` 内含 libcurl 二进制，spec 内已 `collect_all('curl_cffi')` 整体收集。
+- `tkinterdnd2` 内含各平台 tkdnd 原生库，spec 内已 `collect_all('tkinterdnd2')` 整体收集。
 - 图标目录随包携带，代码通过 `sys._MEIPASS` 解析路径。
 
 ## CI / CD（GitHub Actions）

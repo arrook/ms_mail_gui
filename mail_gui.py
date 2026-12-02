@@ -40,6 +40,7 @@ Microsoft 邮箱客户端（Tkinter · Microsoft Graph）
       创建后固定不变；refresh_token 轮换只更新令牌，不迁移缓存文件。
     * 支持从 txt 批量导入：email----password----client_id----refresh_token；
       同邮箱 / 同凭证按设置合并更新或跳过。
+    * 支持把 .txt 账户文件直接拖入窗口导入（依赖 tkinterdnd2，缺失时自动禁用）。
     * 左侧账户栏支持 ID / 名称 / 邮箱 / Client ID / Refresh Token 搜索、
       悬浮基本信息、右键备注与 7 种颜色标记、拖拽 / Ctrl / Shift 多选与批量删除。
     * 详情请求成功后，可用 toRecipients[0].address 自动补全账户邮箱；
@@ -98,6 +99,13 @@ from urllib.parse import quote
 from bs4 import BeautifulSoup
 from curl_cffi import Response, requests
 
+# 可选依赖：文件拖入导入需要 tkinterdnd2；缺失时静默退化，不影响其他功能
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except Exception:
+    DND_FILES = None
+    TkinterDnD = None
+
 # ================================================================
 # ① 常量与配置
 # ================================================================
@@ -121,6 +129,8 @@ FOLDER_CHOICES: tuple[tuple[str, str | None], ...] = (
     ("已发送", "sentitems"),
 )
 FOLDER_LOOKUP: dict[str, str | None] = {label: folder for label, folder in FOLDER_CHOICES}
+
+ACCOUNT_EMPTY_HINT = f"暂无账户\n填写凭证后点击「拉取邮件」\n或将 .txt 账户文件拖入窗口"
 
 # ---- 本地数据（测试版：旧配置直接删除，不做迁移）----
 DATA_DIR = Path.home() / f".ms_mail_gui"
@@ -1191,6 +1201,10 @@ class MailApp(tk.Tk):
         self._current_body = f""
         self._current_html = f""
         self._current_links: list[str] = []
+        self._drop_targets: list[tk.Misc] = []
+        self._drag_hint_active = False
+        self._drag_status_backup: str | None = None
+        self._drag_leave_job: str | None = None
 
         # ---- 变量 ----
         self.client_id_var = tk.StringVar(value=CLIENT_ID_DEFAULT)
@@ -1218,6 +1232,7 @@ class MailApp(tk.Tk):
         self._setup_style()
         self._build_ui()
         self._build_menubar()
+        self._setup_drag_drop()
         self._bind_shortcuts()
         self._restore_session()
         self._center_window()
@@ -1510,6 +1525,111 @@ class MailApp(tk.Tk):
                 command=lambda color=key: self._defer_menu_command(
                     self._set_selected_color, color))
 
+    # ------------------------------------------------------------
+    # 文件拖入导入（需要 tkinterdnd2，缺失时自动不启用）
+    # ------------------------------------------------------------
+
+    def _setup_drag_drop(self) -> None:
+        """把主窗口注册为文件拖放目标。
+
+        * 只接受 .txt 账户文件，丢进窗口任意位置都能触发导入；
+        * 只注册根窗口：tkdnd 会从光标下的控件沿父链查找最近的拖放目标，
+          而在 macOS 上注册本身就会归并到顶层窗口，逐个注册子控件会让
+          同一个窗口被重复注册，屏幕上冒出大量空白小窗口；
+        * tkinterdnd2 不可用或 tkdnd 原生库加载失败时静默跳过。
+        """
+        if TkinterDnD is None or DND_FILES is None:
+            return
+        require = getattr(TkinterDnD, f"_require", None) or getattr(
+            TkinterDnD, f"require", None)
+        if require is None:
+            return
+        try:
+            require(self)
+        except Exception:
+            return
+
+        wrapper = getattr(TkinterDnD, f"DnDWrapper", None)
+        register = getattr(wrapper, f"drop_target_register", None)
+        dnd_bind = getattr(wrapper, f"dnd_bind", None)
+        if register is None or dnd_bind is None:
+            return
+
+        # tkinterdnd2 只把辅助方法挂到 BaseWidget，Tk 根窗口需要补一份
+        for name in (f"_dnd_bind", f"_substitute_dnd",
+                     f"_subst_format_dnd", f"_subst_format_str_dnd"):
+            if hasattr(tk.Tk, name):
+                continue
+            try:
+                setattr(tk.Tk, name, getattr(wrapper, name))
+            except (AttributeError, TypeError):
+                return
+
+        try:
+            register(self, DND_FILES)
+            dnd_bind(self, f"<<DropEnter>>", self._on_drag_enter)
+            dnd_bind(self, f"<<DropLeave>>", self._on_drag_leave)
+            dnd_bind(self, f"<<Drop>>", self._on_files_dropped)
+        except (tk.TclError, AttributeError):
+            return
+        self._drop_targets = [self]
+
+    def _on_drag_enter(self, _event: Any = None) -> None:
+        if self._drag_leave_job is not None:
+            try:
+                self.after_cancel(self._drag_leave_job)
+            except tk.TclError:
+                pass
+            self._drag_leave_job = None
+        if self._drag_hint_active:
+            return
+        self._drag_hint_active = True
+        self._drag_status_backup = self.status_var.get()
+        self._set_status(f"松开鼠标即可导入拖入的 .txt 账户文件。")
+
+    def _on_drag_leave(self, _event: Any = None) -> None:
+        # 子控件之间切换会连续触发 Leave / Enter，延迟恢复避免状态栏闪烁
+        if self._drag_leave_job is not None:
+            return
+        self._drag_leave_job = self.after(150, self._reset_drag_hint)
+
+    def _reset_drag_hint(self) -> None:
+        if self._drag_leave_job is not None:
+            try:
+                self.after_cancel(self._drag_leave_job)
+            except tk.TclError:
+                pass
+            self._drag_leave_job = None
+        if not self._drag_hint_active:
+            return
+        self._drag_hint_active = False
+        if self._drag_status_backup is not None:
+            self._set_status(self._drag_status_backup)
+        self._drag_status_backup = None
+
+    def _on_files_dropped(self, event: Any = None) -> None:
+        self._reset_drag_hint()
+
+        raw = str(getattr(event, f"data", f"") or f"")
+        try:
+            items = list(self.tk.splitlist(raw))
+        except tk.TclError:
+            items = raw.split()
+        paths = [Path(item) for item in items if item]
+        accepted = [
+            path for path in paths
+            if path.is_file() and path.suffix.casefold() == f".txt"
+        ]
+        ignored = len(paths) - len(accepted)
+        if not accepted:
+            self._set_status(
+                f"拖入的内容里没有可导入的 .txt 账户文件（已忽略 {ignored} 项）。")
+            return
+        if ignored:
+            self._set_status(f"已接收 {len(accepted)} 个文件，忽略 {ignored} 项。")
+        self.after_idle(
+            lambda targets=accepted: self._import_account_paths(targets))
+
     def _import_accounts(self) -> None:
         paths = filedialog.askopenfilenames(
             parent=self,
@@ -1518,13 +1638,14 @@ class MailApp(tk.Tk):
         )
         if not paths:
             return
+        self._import_account_paths([Path(text) for text in paths])
 
+    def _import_account_paths(self, paths: list[Path]) -> None:
         conflict = str(self.store.prefs.get(f"import_conflicts") or f"merge")
         added = updated = skipped = duplicates = 0
         errors: list[str] = []
         seen: set[tuple[str, str]] = set()
-        for path_text in paths:
-            path = Path(path_text)
+        for path in paths:
             content = read_text_file(path)
             if not content.strip():
                 errors.append(f"{path.name}: 文件为空或无法读取")
@@ -1839,9 +1960,9 @@ class MailApp(tk.Tk):
         self._build_account_menu()
 
         self.account_empty_label = ttk.Label(
-            wrap, text=f"暂无账户\n填写凭证后点击「拉取邮件」",
+            wrap, text=ACCOUNT_EMPTY_HINT,
             style=f"CardMuted.TLabel", anchor=f"center", justify=f"center",
-            wraplength=150)
+            wraplength=200)
         self.account_empty_label.place(relx=0.5, rely=0.35, anchor=f"center")
 
         footer = ttk.Frame(panel, style=f"Card.TFrame")
@@ -2158,7 +2279,7 @@ class MailApp(tk.Tk):
             self._activate_account(current)
         else:
             self._load_empty_state(f"暂无账户\n填写凭证后点击「拉取邮件」")
-            self._set_status(f"就绪：填写凭证后点击「拉取邮件」添加账户。")
+            self._set_status(f"就绪：填写凭证后点击「拉取邮件」添加账户，或把 .txt 账户文件拖入窗口导入。")
 
     def _refresh_accounts(
         self, select: str | None = None, *, preserve_selection: bool = True
@@ -2216,10 +2337,10 @@ class MailApp(tk.Tk):
             self.account_count_var.set(
                 f"匹配 {len(visible)} / {total}" if total else f"暂无")
             hint = (f"没有匹配的账户\n换个关键字，或点「×」清除"
-                    if total else f"暂无账户\n填写凭证后点击「拉取邮件」")
+                    if total else ACCOUNT_EMPTY_HINT)
         else:
             self.account_count_var.set(f"{len(visible)} 个" if visible else f"暂无")
-            hint = f"暂无账户\n填写凭证后点击「拉取邮件」"
+            hint = ACCOUNT_EMPTY_HINT
         if visible:
             self.account_empty_label.place_forget()
         else:

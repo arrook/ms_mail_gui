@@ -25,6 +25,12 @@ datas += _tmp[0]
 binaries += _tmp[1]
 hiddenimports += _tmp[2]
 
+# tkinterdnd2 内含各平台 tkdnd 原生库（文件拖入导入用），整体收集最稳妥
+_tmp = collect_all('tkinterdnd2')
+datas += _tmp[0]
+binaries += _tmp[1]
+hiddenimports += _tmp[2]
+
 # 图标按平台选择：Windows 用 .ico，macOS 用 .icns，Linux 可执行文件不嵌入图标
 if sys.platform == 'win32':
     ICON = 'assets/icons/app.ico'
