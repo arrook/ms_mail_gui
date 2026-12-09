@@ -2762,8 +2762,8 @@ class MailApp(tk.Tk):
             if isinstance(value, dict) and isinstance(value.get("detail"), dict):
                 self._cached_details[str(key)] = value
         self._cache_updated_at = cache["updated_at"]
-        if self.filter_var.get():
-            self.filter_var.set(f"")
+        # if self.filter_var.get():
+        #     self.filter_var.set(f"")
         self._rebuild_tree()
         self._clear_detail(f"从左侧列表选择一封邮件，即可查看详情。")
         self.load_more_button.state(["disabled"])
