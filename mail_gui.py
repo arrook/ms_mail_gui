@@ -1179,6 +1179,9 @@ class MailApp(tk.Tk):
         self._cache_updated_at = f""
         self._refresh_context: dict[str, Any] | None = None
         self._suppress_account_select = False
+        self._passive_account_selection: tuple[str, ...] | None = None
+        self._deferred_menu_commands: list[Callable[[], None]] = []
+        self._deferred_menu_pending = False
         self._account_visible_ids: list[str] = []
         self._account_tip: tk.Frame | None = None
         self._account_tip_job: str | None = None
@@ -1232,6 +1235,7 @@ class MailApp(tk.Tk):
         self._setup_style()
         self._build_ui()
         self._build_menubar()
+        self.bind(f"<<DeferredMenuCommand>>", self._run_deferred_menu_commands)
         self._setup_drag_drop()
         self._bind_shortcuts()
         self._restore_session()
@@ -1506,12 +1510,38 @@ class MailApp(tk.Tk):
     def _defer_menu_command(
         self, callback: Callable[..., Any], *args: Any
     ) -> None:
-        """macOS 原生菜单跟踪期间不能进入 wait_window/messagebox 的嵌套事件循环。"""
+        """把菜单命令投递到顶层事件循环执行。
+
+        macOS Tk 在原生菜单跟踪以及 CoreAnimation 重绘
+        （drawRect -> generateExposeEvents）期间会主动抽干 Tcl 的 idle/timer
+        回调，此时 NSRunLoop 处于事件模式；在这些回调里进入
+        wait_window/messagebox 的嵌套事件循环会收不到 NS 事件而永久卡死。
+        窗口事件只在顶层 Tk 事件循环派发，因此用 when="tail" 的虚拟事件排队。
+        """
         def run() -> None:
             if not self._closing:
                 callback(*args)
 
-        self.after_idle(run)
+        self._deferred_menu_commands.append(run)
+        if self._deferred_menu_pending:
+            return
+        self._deferred_menu_pending = True
+        try:
+            self.event_generate(f"<<DeferredMenuCommand>>", when=f"tail")
+        except tk.TclError:
+            self._deferred_menu_pending = False
+            self._deferred_menu_commands.clear()
+
+    def _run_deferred_menu_commands(
+        self, _event: tk.Event | None = None
+    ) -> None:
+        self._deferred_menu_pending = False
+        while self._deferred_menu_commands:
+            run = self._deferred_menu_commands.pop(0)
+            if self._closing:
+                self._deferred_menu_commands.clear()
+                return
+            run()
 
     def _fill_color_menu(self, color_menu: tk.Menu) -> None:
         color_menu.add_command(
@@ -1627,8 +1657,10 @@ class MailApp(tk.Tk):
             return
         if ignored:
             self._set_status(f"已接收 {len(accepted)} 个文件，忽略 {ignored} 项。")
-        self.after_idle(
-            lambda targets=accepted: self._import_account_paths(targets))
+        # 不用 after_idle：macOS Tk 在绘制回调中会抽干 idle 队列，若其中再弹
+        # messagebox 会卡死；0ms 定时器只在顶层事件循环执行。
+        self.after(
+            0, lambda targets=accepted: self._import_account_paths(targets))
 
     def _import_accounts(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -2349,12 +2381,19 @@ class MailApp(tk.Tk):
 
     # ---- 账户列表：单选 / 拖拽多选 / 悬浮信息 ----
 
-    def _on_account_selected(self, _event: tk.Event | None = None) -> None:
+    def _on_account_selected(
+        self, _event: tk.Event | None = None, *, explicit: bool = False
+    ) -> None:
         if self._suppress_account_select or self._account_drag_active:
             return
         selection = self.account_tree.selection()
         if not selection:
+            self._passive_account_selection = None
             return
+        if not explicit and self._passive_account_selection == tuple(selection):
+            # 右键仅用于定位菜单目标的选中，不应触发切换账户与拉取邮件
+            return
+        self._passive_account_selection = None
         if len(selection) > 1:
             self._set_status(
                 f"已选中 {len(selection)} 个账户；右键可批量标记颜色或删除。")
@@ -2387,6 +2426,7 @@ class MailApp(tk.Tk):
             start, end = end, start
         self._account_drag_active = True
         self._suppress_account_select = True
+        self._passive_account_selection = None
         self.account_tree.selection_set(self._account_visible_ids[start:end + 1])
         self.account_tree.focus(row)
         return f"break"
@@ -2402,7 +2442,7 @@ class MailApp(tk.Tk):
                 self._set_status(
                     f"已选中 {len(selection)} 个账户；右键可批量标记颜色或删除。")
             return f"break"
-        self._on_account_selected()
+        self._on_account_selected(explicit=True)
         return None
 
     def _on_account_motion(self, event: tk.Event) -> None:
@@ -2532,12 +2572,17 @@ class MailApp(tk.Tk):
             if not row:
                 return
             self.account_tree.focus(row)
-            if row not in self.account_tree.selection():
+            selection = self.account_tree.selection()
+            if row not in selection:
+                # 记录被动选中，供异步 <<TreeviewSelect>> 识别并跳过激活
+                self._passive_account_selection = (row,)
                 self._suppress_account_select = True
                 try:
                     self.account_tree.selection_set(row)
                 finally:
                     self._suppress_account_select = False
+            elif tuple(selection) != self._passive_account_selection:
+                self._passive_account_selection = None
             try:
                 menu.tk_popup(event.x_root, event.y_root)
             finally:
@@ -2727,6 +2772,7 @@ class MailApp(tk.Tk):
         self.account_id_var.set(f"")
         self.client_id_var.set(CLIENT_ID_DEFAULT)
         self.refresh_token_var.set(f"")
+        self._passive_account_selection = None
         self._suppress_account_select = True
         try:
             self.account_tree.selection_remove(self.account_tree.selection())
